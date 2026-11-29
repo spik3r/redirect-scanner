@@ -57,7 +57,7 @@ const DEFAULTS = {
   maxResponseBytes: 16 * 1024,
   maxResponseHeaders: 8,
   maxRequestsPerMinute: 120,
-  minTokenLength: 24,
+  minTokenLength: 8,
   maxTokenLength: 128,
 };
 

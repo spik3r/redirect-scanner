@@ -70,6 +70,18 @@ function token(char: string): string {
 }
 
 describe("oob callback routes", () => {
+  it("accepts eight-character callback tokens and rejects shorter ones", async () => {
+    const env = makeEnv();
+    const callback = await handleOob(makeReq("/oob/short123"), env as never);
+    expect(callback?.status).toBe(200);
+
+    const hits = await handleOob(makeReq("/oob/hits?token=short123"), env as never);
+    expect((await hits?.json())?.hits?.[0]?.event_type).toBe("callback_hit");
+
+    const tooShort = await handleOob(makeReq("/oob/hits?token=short12"), env as never);
+    expect(tooShort?.status).toBe(400);
+  });
+
   it("does not write KV rate-limit state for authenticated console reads", async () => {
     const env = makeEnv();
     const kv = env.OOB as MemoryKV;
@@ -423,9 +435,9 @@ describe("oob callback routes", () => {
     } as Env;
     const kv = env.OOB as MemoryKV;
 
-    const json = await handleOob(makeReq("/oob/too-short"), env as never);
+    const json = await handleOob(makeReq("/oob/short12"), env as never);
     const pixel = await handleOob(makeReq("/oob/bad!.gif"), env as never);
-    const query = await handleOob(makeReq("/oob?token=also-too-short"), env as never);
+    const query = await handleOob(makeReq("/oob?token=short12"), env as never);
     const unrelated = await handleOob(makeReq("/not-a-collector-route"), env as never);
 
     expect(json?.status).toBe(400);
