@@ -28,3 +28,20 @@ id = "a8a9e2197170498ab375a1719bb74c28"
 [observability]
 enabled = true
 head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+invocation_logs = false
+
+[[ratelimits]]
+name = "OOB_RATE_LIMIT"
+namespace_id = "1001"
+simple = { limit = 120, period = 60 }
+
+[[durable_objects.bindings]]
+name = "KV_WRITE_BUDGET"
+class_name = "KvWriteBudget"
+
+[[migrations]]
+tag = "kv-write-budget-v1"
+new_sqlite_classes = ["KvWriteBudget"]

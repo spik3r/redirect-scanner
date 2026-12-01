@@ -1,4 +1,3 @@
-import { baseLog, logEntry } from "../lib/log";
 import { isSafeJsonpCallback } from "./oob";
 
 /**
@@ -22,8 +21,6 @@ export function jsonPayload(request: Request): Response {
   const cb = getParam(request, "callback");
   const statusParam = Number(getParam(request, "status") || "200");
   const status = Number.isFinite(statusParam) ? Math.min(599, Math.max(200, Math.floor(statusParam))) : 200;
-  const log = baseLog(request);
-  logEntry({ ...log, event: "payload:json", callback: cb || undefined });
 
   const body: Record<string, unknown> = {
     status: "ok",
@@ -49,8 +46,6 @@ export function jsonPayload(request: Request): Response {
 }
 
 export function yamlPayload(request: Request): Response {
-  const log = baseLog(request);
-  logEntry({ ...log, event: "payload:yaml" });
 
   const body = [
     "---",
@@ -69,8 +64,6 @@ export function yamlPayload(request: Request): Response {
 }
 
 export function xmlPayload(request: Request): Response {
-  const log = baseLog(request);
-  logEntry({ ...log, event: "payload:xml" });
 
   const body = [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -91,9 +84,7 @@ export function xmlPayload(request: Request): Response {
 }
 
 export function htmlPayload(request: Request): Response {
-  const log = baseLog(request);
   const title = getParam(request, "title") || "Webhook";
-  logEntry({ ...log, event: "payload:html", title });
 
   const body = `<!DOCTYPE html>
 <html lang="en">
@@ -120,12 +111,10 @@ export function htmlPayload(request: Request): Response {
 
 export function jsPayload(request: Request): Response {
   const cb = getParam(request, "callback");
-  const log = baseLog(request);
   const statusParam = Number(getParam(request, "status") || "200");
   const status = Number.isFinite(statusParam) ? Math.min(599, Math.max(200, Math.floor(statusParam))) : 200;
   const message = getParam(request, "message") || `Webhook JS payload loaded at ${new Date().toISOString()}`;
   const safeMessage = message.replace(/[\r\n]/g, " ").slice(0, 2048);
-  logEntry({ ...log, event: "payload:js", callback: cb || undefined, status });
 
   const callback = cb ? cb.trim() : "";
   if (cb && !isSafeJsonpCallback(callback)) {
@@ -152,8 +141,6 @@ export function jsPayload(request: Request): Response {
 export function ssrfRedirect(request: Request): Response {
   const url = new URL(request.url);
   const target = url.searchParams.get("url");
-  const log = baseLog(request);
-  logEntry({ ...log, event: "ssrf:redirect", target: target || undefined });
 
   if (!target) {
     return new Response(
@@ -174,8 +161,6 @@ export function ssrfRedirect(request: Request): Response {
  * GitLab will execute the jobs defined here, triggering requests back to internal services.
  */
 export function ssrfIncludeYaml(request: Request, baseUrl: string): Response {
-  const log = baseLog(request);
-  logEntry({ ...log, event: "payload:ssrf-include-remote" });
 
   // Resolve a scan target URL from query or default to cycle
   const redirectTarget = getParam(request, "target") || `${baseUrl}/ssrf/sweep.yml`;
@@ -207,8 +192,6 @@ export function ssrfIncludeYaml(request: Request, baseUrl: string): Response {
  * Each job hits a different internal service category for maximum coverage.
  */
 export function ssrfChainedYaml(request: Request, baseUrl: string): Response {
-  const log = baseLog(request);
-  logEntry({ ...log, event: "payload:ssrf-chained" });
 
   const body = [
     "---",
@@ -315,8 +298,6 @@ export function ssrfChainedYaml(request: Request, baseUrl: string): Response {
 
 export function xssPayload(request: Request): Response {
   const param = getParam(request, "payload");
-  const log = baseLog(request);
-  logEntry({ ...log, event: "payload:xss", payload: param || undefined });
 
   const payload = param || "<script>alert(1)</script>";
 
@@ -357,7 +338,6 @@ function escapeHtml(s: string): string {
  */
 export function ssrfSweepYaml(request: Request, baseUrl: string): Response {
   const url = new URL(request.url);
-  const log = baseLog(request);
 
   const raw = getParam(request, "hosts") || "127.0.0.1:80,127.0.0.1:443,169.254.169.254:80";
   const token = (getParam(request, "token") || "sweep").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 128);
@@ -370,7 +350,6 @@ export function ssrfSweepYaml(request: Request, baseUrl: string): Response {
     .filter((h) => /^[A-Za-z0-9._:\[\]-]{1,64}$/.test(h))
     .slice(0, 25);
 
-  logEntry({ ...log, event: "ssrf:sweep", count: hosts.length });
 
   const lines = [
     "---",
