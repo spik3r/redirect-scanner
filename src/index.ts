@@ -1,4 +1,4 @@
-import { baseLog, logEntry } from "./lib/log";
+export { KvWriteBudget } from "./lib/kv-write-budget";
 import { handleOob, type OobEnv } from "./handlers/oob";
 import { fixtureDefinitions, handleFixture } from "./handlers/fixtures";
 import {
@@ -41,11 +41,8 @@ export default {
       const res = handleFixture(request);
       if (res) return res;
     }
-    const log = baseLog(request);
 
     // ── OOB collector ──────────────────────────────────────────
-    // First, because once a wildcard record exists a callback can arrive on
-    // any host label and must not fall through to a payload route.
     {
       const res = await handleOob(request, env);
       if (res) return res;
@@ -79,7 +76,6 @@ export default {
 
     // ── Health check ───────────────────────────────────────────
     if (path === "/") {
-      logEntry({ ...log, event: "health" });
       return new Response(
         JSON.stringify(
           {
@@ -104,7 +100,6 @@ export default {
                 "/delay/<token>?ms=1000",
                 "/json/<token>?callback=<fn>",
                 "/js/<token>?callback=<fn>",
-                "<token>.<this host>         host form (needs a wildcard DNS record)",
               ],
               ai: [
                 "/ai/canary.txt?token=<t>    benign retrieval control",
@@ -148,7 +143,6 @@ export default {
     }
 
     // ── 404 ────────────────────────────────────────────────────
-    logEntry({ ...log, event: "404", path });
     return new Response(
       JSON.stringify({ error: "Not Found", path, hint: "Visit / for available endpoints" }),
       { status: 404, headers: { "Content-Type": "application/json" } }

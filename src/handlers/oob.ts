@@ -1,3 +1,4 @@
+import { KvWriteBudgetError, putCollectorValue } from "../lib/kv-write-budget";
 import { baseLog, logEntry } from "../lib/log";
 
 const ENCODER = new TextEncoder();
@@ -47,6 +48,8 @@ const SAFE_RESPONSE_CONTENT_TYPES = new Set([
 const HEADER_VALUE_ALLOWLIST = new Set(["x-research-marker", "x-codex-probe"]);
 const ALLOWED_REDIRECT_SCHEMES = /^https?:$/;
 
+const RATE_WINDOW_SECONDS = 60;
+
 const DEFAULTS = {
   hitTtlSeconds: 60 * 60 * 24 * 7,
   maxHitsPerToken: 50,
@@ -61,10 +64,10 @@ const DEFAULTS = {
   maxTokenLength: 128,
 };
 
-const RATE_WINDOW_SECONDS = 60;
-
 export interface OobEnv {
   OOB?: KVNamespace;
+  OOB_RATE_LIMIT?: RateLimit;
+  KV_WRITE_BUDGET?: DurableObjectNamespace;
   ADMIN_TOKEN?: string;
   ADMIN_TOKEN_HEADER?: string;
   TOKEN_HMAC_SECRET?: string;
@@ -79,8 +82,6 @@ export interface OobEnv {
   MAX_DELAY_MS?: string;
   MAX_RESPONSE_BYTES?: string;
   MAX_RESPONSE_HEADERS?: string;
-  MAX_REQUESTS_PER_MINUTE?: string;
-  MAX_REQUEST_BYTES_PER_MINUTE?: string;
   TOKEN_MIN_LENGTH?: string;
   TOKEN_MAX_LENGTH?: string;
 }
@@ -212,14 +213,10 @@ function getEnvConfig(env: OobEnv) {
     maxDelayMs: intVal(env.MAX_DELAY_MS, DEFAULTS.maxDelayMs),
     maxResponseBytes: intVal(env.MAX_RESPONSE_BYTES, DEFAULTS.maxResponseBytes),
     maxResponseHeaders: intVal(env.MAX_RESPONSE_HEADERS, DEFAULTS.maxResponseHeaders),
-    maxRequestsPerMinute: intVal(
-      env.MAX_REQUESTS_PER_MINUTE || env.MAX_REQUEST_BYTES_PER_MINUTE,
-      DEFAULTS.maxRequestsPerMinute,
-    ),
     minTokenLength: intVal(env.TOKEN_MIN_LENGTH, DEFAULTS.minTokenLength),
     maxTokenLength: intVal(env.TOKEN_MAX_LENGTH, DEFAULTS.maxTokenLength),
     requireSignedTokens: falseByDefault(env.REQUIRE_SIGNED_TOKENS),
-    skipRateLimit: trueByDefault(env.SKIP_RATE_LIMIT),
+    skipRateLimit: falseByDefault(env.SKIP_RATE_LIMIT),
     skipRecentTokens: trueByDefault(env.SKIP_RECENT_TOKENS),
   };
 }
@@ -445,30 +442,6 @@ async function readBody(
   };
 }
 
-async function checkRateLimit(env: OobEnv, request: Request, limit: number): Promise<boolean> {
-  if (!env.OOB || limit <= 0) return true;
-  const ip = request.headers.get("CF-Connecting-IP") || "0.0.0.0";
-  const bucket = ip.includes(":") ? ip.split(":").slice(0, 3).join(":") + "::" : ip.split(".").slice(0, 3).join(".") + ".0";
-  const key = `rl:${bucket}`;
-
-  const now = Date.now();
-  const state = await env.OOB.get<{ windowStart: number; count: number }>(key, "json");
-  const windowStart = state?.windowStart || now;
-  const count = state?.count || 0;
-
-  if (now - windowStart > RATE_WINDOW_SECONDS * 1000) {
-    await env.OOB.put(key, JSON.stringify({ windowStart: now, count: 1 }), { expirationTtl: RATE_WINDOW_SECONDS });
-    return true;
-  }
-
-  if (count >= limit) {
-    return false;
-  }
-
-  await env.OOB.put(key, JSON.stringify({ windowStart, count: count + 1 }), { expirationTtl: RATE_WINDOW_SECONDS });
-  return true;
-}
-
 async function readStorage(env: OobEnv, token: string): Promise<OobHit[]> {
   if (!env.OOB) return [];
   try {
@@ -481,12 +454,12 @@ async function readStorage(env: OobEnv, token: string): Promise<OobHit[]> {
 
 async function writeStorage(env: OobEnv, token: string, ttlSeconds: number, hits: OobHit[]): Promise<void> {
   if (!env.OOB) return;
-  await env.OOB.put(`hits:${token}`, JSON.stringify({ hits }), { expirationTtl: ttlSeconds });
+  await putCollectorValue(env, `hits:${token}`, JSON.stringify({ hits }), { expirationTtl: ttlSeconds });
 }
 
-function maskedLogEntry(hit: OobHit): void {
+function maskedLogEntry(request: Request, hit: OobHit): void {
   logEntry({
-    ...baseLog(new Request("https://hooks.invalid/log")),
+    ...baseLog(request),
     event: hit.event_type,
     hit_id: hit.hit_id,
     token: safeToken(hit.token),
@@ -500,9 +473,11 @@ function maskedLogEntry(hit: OobHit): void {
   });
 }
 
-async function recordHit(env: OobEnv, config: ReturnType<typeof getEnvConfig>, hit: OobHit): Promise<void> {
+async function recordHit(request: Request, env: OobEnv, config: ReturnType<typeof getEnvConfig>, hit: OobHit): Promise<void> {
+  const { pathname } = new URL(request.url);
+  if (pathname !== "/oob" && !pathname.startsWith("/oob/")) return;
   if (!await isAcceptedToken(env, config, hit.token)) return;
-  maskedLogEntry(hit);
+  maskedLogEntry(request, hit);
   if (!env.OOB) return;
   const prior = await readStorage(env, hit.token);
   if (prior.length >= config.maxHitsPerToken) return;
@@ -519,7 +494,7 @@ async function recordHit(env: OobEnv, config: ReturnType<typeof getEnvConfig>, h
       { token: hit.token, last_seen: hit.timestamp, hit_count: (existing?.hit_count || 0) + 1 },
       ...previous.filter((entry) => entry.token !== hit.token),
     ].slice(0, MAX_RECENT_TOKENS);
-    await env.OOB.put(RECENT_TOKENS_KEY, JSON.stringify({ tokens: recent }), {
+    await putCollectorValue(env, RECENT_TOKENS_KEY, JSON.stringify({ tokens: recent }), {
       expirationTtl: config.hitTtlSeconds,
     });
   }
@@ -858,13 +833,8 @@ function extractToken(request: Request, config: ReturnType<typeof getEnvConfig>)
     if (token) return { token, eventType: found.eventType === "admin_request" ? "admin_request" : "callback_hit" };
   }
 
-  const hostParts = new URL(request.url).hostname.split(".");
-  if (hostParts.length >= 3) {
-    const token = parseToken(hostParts[0], config);
-    if (token) return { token, eventType: "callback_hit" };
-  }
-
   const url = new URL(request.url);
+  if (url.pathname !== "/oob") return null;
   const queryToken = parseToken(url.searchParams.get("token") || url.searchParams.get("t"), config);
   if (queryToken) return { token: queryToken, eventType: "callback_hit" };
 
@@ -949,7 +919,7 @@ async function updatePlanIndex(env: OobEnv, plan: ResponsePlan | null, removeTok
   const stored = await env.OOB?.get<{ tokens: string[] }>(RESPONSE_PLAN_INDEX, "json");
   let tokens = (stored?.tokens || []).filter((token) => token !== removeToken && token !== plan?.start_token);
   if (plan) tokens = [plan.start_token, ...tokens].slice(0, MAX_RECENT_TOKENS);
-  await env.OOB?.put(RESPONSE_PLAN_INDEX, JSON.stringify({ tokens }), { expirationTtl: RESPONSE_PLAN_TTL_SECONDS });
+  await putCollectorValue(env, RESPONSE_PLAN_INDEX, JSON.stringify({ tokens }), { expirationTtl: RESPONSE_PLAN_TTL_SECONDS });
 }
 
 async function manageResponsePlans(request: Request, env: OobEnv, config: ReturnType<typeof getEnvConfig>): Promise<Response> {
@@ -1011,7 +981,7 @@ async function manageResponsePlans(request: Request, env: OobEnv, config: Return
   if (!Number.isInteger(ttl) || !Number.isInteger(maxUses)) return jsonResponse({ error: "expiry and maximum uses must be integers" }, 400);
   const now = new Date();
   const plan: ResponsePlan = { start_token: startToken, callback_token: callbackToken, final_token: finalToken, redirect_hops: redirectHops, redirect_status: redirectStatus, destination, get, head, created_at: existing?.created_at || now.toISOString(), expires_at: new Date(now.getTime() + ttl * 1000).toISOString(), max_uses: maxUses, uses: existing?.uses || 0, allow_http: input.allow_http === true, allowed_hosts: Array.isArray(input.allowed_hosts) ? input.allowed_hosts.map(String) : [] };
-  await env.OOB.put(`${RESPONSE_PLAN_PREFIX}${startToken}`, JSON.stringify(plan), { expirationTtl: ttl });
+  await putCollectorValue(env, `${RESPONSE_PLAN_PREFIX}${startToken}`, JSON.stringify(plan), { expirationTtl: ttl });
   await updatePlanIndex(env, plan);
   return jsonResponse({ ...publicPlan(plan, url.origin), expires_in_seconds: ttl });
 }
@@ -1034,15 +1004,9 @@ async function serveResponsePlan(request: Request, env: OobEnv, config: ReturnTy
     if (plan.uses >= plan.max_uses) return jsonResponse({ error: "response capability maximum use count reached" }, 410);
     plan.uses += 1;
     const remaining = Math.max(60, Math.floor((Date.parse(plan.expires_at) - Date.now()) / 1000));
-    await env.OOB.put(`${RESPONSE_PLAN_PREFIX}${startToken}`, JSON.stringify(plan), { expirationTtl: remaining });
+    await putCollectorValue(env, `${RESPONSE_PLAN_PREFIX}${startToken}`, JSON.stringify(plan), { expirationTtl: remaining });
   }
   const location = plan.redirect_hops > hop ? (hop + 1 < plan.redirect_hops ? `${url.origin}/r/${plan.start_token}/${hop + 1}` : plan.destination) : undefined;
-  const hit = await buildRecord(request, plan.callback_token, "callback_hit", config, plan.redirect_hops > hop ? plan.redirect_status : (request.method === "HEAD" ? plan.head.status : plan.get.status));
-  hit.response_location = location;
-  hit.redirect_chain_id = plan.start_token;
-  hit.redirect_hop = hop + 1;
-  hit.redirect_hops_total = plan.redirect_hops + 1;
-  await recordHit(env, config, hit);
   if (plan.redirect_hops > hop) {
     return new Response(null, { status: plan.redirect_status, headers: { Location: location!, "Cache-Control": "no-store", "X-Route": "response-plan" } });
   }
@@ -1050,7 +1014,20 @@ async function serveResponsePlan(request: Request, env: OobEnv, config: ReturnTy
 }
 
 export async function handleOob(request: Request, env: OobEnv): Promise<Response | null> {
+  try {
+    return await routeOob(request, env);
+  } catch (error) {
+    if (!(error instanceof KvWriteBudgetError)) throw error;
+    const response = jsonResponse({ error: "daily collector write budget exhausted" }, 429);
+    response.headers.set("Retry-After", String(86_400 - Math.floor(Date.now() / 1000) % 86_400));
+    response.headers.set("Cache-Control", "no-store");
+    return response;
+  }
+}
+
+async function routeOob(request: Request, env: OobEnv): Promise<Response | null> {
   const url = new URL(request.url);
+  if (url.hostname !== "hooks.mement0rq.com") return null;
   const method = request.method.toUpperCase();
   const config = getEnvConfig(env);
 
@@ -1072,9 +1049,12 @@ export async function handleOob(request: Request, env: OobEnv): Promise<Response
     url.pathname === "/oob/admin/responses" ||
     url.pathname.startsWith("/oob/admin/responses/")
   );
-  const allowed = authenticatedConsoleRead || config.skipRateLimit || await checkRateLimit(env, request, config.maxRequestsPerMinute);
-  if (!allowed) {
-    return addRateLimitHeaders(jsonResponse({ error: "rate limit exceeded" }, 429), 0, config.maxRequestsPerMinute);
+  if (!authenticatedConsoleRead && !config.skipRateLimit && env.OOB_RATE_LIMIT) {
+    const key = request.headers.get("CF-Connecting-IP") || "unknown";
+    const { success } = await env.OOB_RATE_LIMIT.limit({ key });
+    if (!success) {
+      return addRateLimitHeaders(jsonResponse({ error: "rate limit exceeded" }, 429), 0, DEFAULTS.maxRequestsPerMinute);
+    }
   }
 
   if (url.pathname === "/oob/admin/responses" || url.pathname.startsWith("/oob/admin/responses/")) return manageResponsePlans(request, env, config);
@@ -1095,7 +1075,7 @@ export async function handleOob(request: Request, env: OobEnv): Promise<Response
     }).filter((hit) => hit.event_type !== "hits_query");
 
     if (env.OOB) {
-      maskedLogEntry(await buildRecord(request, token, "hits_query", config));
+      maskedLogEntry(request, await buildRecord(request, token, "hits_query", config));
       return jsonResponse({ token, event_type: "hits_query", count: filtered.length, hits: filtered.map(safePublicHit) });
     }
 
@@ -1143,12 +1123,12 @@ export async function handleOob(request: Request, env: OobEnv): Promise<Response
         if (!config.skipRecentTokens) {
           const stored = await env.OOB.get<RecentTokenStorage>(RECENT_TOKENS_KEY, "json");
           const recent = (stored?.tokens || []).filter((entry) => entry.token !== token);
-          await env.OOB.put(RECENT_TOKENS_KEY, JSON.stringify({ tokens: recent }), {
+          await putCollectorValue(env, RECENT_TOKENS_KEY, JSON.stringify({ tokens: recent }), {
             expirationTtl: config.hitTtlSeconds,
           });
         }
       }
-      maskedLogEntry(await buildRecord(request, token, "admin_request", config));
+      maskedLogEntry(request, await buildRecord(request, token, "admin_request", config));
       return jsonResponse({ token, deleted: true });
     }
 
@@ -1163,7 +1143,7 @@ export async function handleOob(request: Request, env: OobEnv): Promise<Response
       until: url.searchParams.get("until"),
     });
 
-    maskedLogEntry(await buildRecord(request, token, "admin_request", config));
+    maskedLogEntry(request, await buildRecord(request, token, "admin_request", config));
     return jsonResponse({ token, event_type: "admin_request", count: filtered.length, hits: filtered });
   }
 
@@ -1187,7 +1167,6 @@ export async function handleOob(request: Request, env: OobEnv): Promise<Response
     next.searchParams.set("oob_redirect_hop", "1");
     next.searchParams.set("oob_hops", String(hops));
 
-    await recordHit(env, config, await buildRecord(request, token, "admin_request", config));
     return new Response(null, { status, headers: { Location: next.toString(), "X-Route": "redirect-chain" } });
   }
 
@@ -1211,7 +1190,6 @@ export async function handleOob(request: Request, env: OobEnv): Promise<Response
     const metaUrl = new URL(withMeta);
 
     if (state.hop >= state.maxHops || isRedirectLoop(metaUrl, { chainId: state.chainId, hop: state.hop })) {
-      await recordHit(env, config, await buildRecord(request, token, "admin_request", config));
       return new Response(null, { status, headers: { Location: withMeta, "X-Route": "redirect" } });
     }
 
@@ -1226,7 +1204,6 @@ export async function handleOob(request: Request, env: OobEnv): Promise<Response
     next.searchParams.set("oob_redirect_hop", String(state.hop + 1));
     next.searchParams.set("oob_hops", String(state.maxHops));
 
-    await recordHit(env, config, await buildRecord(request, token, "admin_request", config));
     return new Response(null, { status, headers: { Location: next.toString(), "X-Route": "redirect" } });
   }
 
@@ -1234,7 +1211,6 @@ export async function handleOob(request: Request, env: OobEnv): Promise<Response
     if (!isAdminRequest(request, env)) return jsonResponse({ error: "missing or invalid admin credentials" }, 401);
     const token = parseToken(url.pathname.split("/").filter(Boolean)[1], config);
     if (!token) return jsonResponse({ error: "invalid token" }, 400);
-    await recordHit(env, config, await buildRecord(request, token, "admin_request", config));
     return safeResponseFromQuery(request, config, { contentType: "text/plain", body: "{}" });
   }
 
@@ -1242,7 +1218,6 @@ export async function handleOob(request: Request, env: OobEnv): Promise<Response
     if (!isAdminRequest(request, env)) return jsonResponse({ error: "missing or invalid admin credentials" }, 401);
     const token = parseToken(url.pathname.split("/").filter(Boolean)[1], config);
     if (!token) return jsonResponse({ error: "invalid token" }, 400);
-    await recordHit(env, config, await buildRecord(request, token, "admin_request", config));
     return safeResponseFromQuery(request, config, {
       contentType: url.searchParams.get("content_type") || "text/plain",
       body: "",
@@ -1263,7 +1238,6 @@ export async function handleOob(request: Request, env: OobEnv): Promise<Response
         body: defaultBody,
       },
     );
-    await recordHit(env, config, await buildRecord(request, token, "callback_hit", config, response.status));
     return response;
   }
 
@@ -1271,7 +1245,7 @@ export async function handleOob(request: Request, env: OobEnv): Promise<Response
   if (!found) return null;
 
   const hit = await buildRecord(request, found.token, found.eventType, config, 200);
-  await recordHit(env, config, hit);
+  await recordHit(request, env, config, hit);
 
   if (/\.(gif|png)$/i.test(url.pathname)) {
     return new Response(PIXEL_GIF, {

@@ -39,8 +39,6 @@ interface Env {
   SKIP_RECENT_TOKENS?: string;
   MAX_HITS_PER_TOKEN?: string;
   MAX_BODY_BYTES?: string;
-  MAX_REQUESTS_PER_MINUTE?: string;
-  MAX_REQUEST_BYTES_PER_MINUTE?: string;
   MAX_DELAY_MS?: string;
   MAX_RESPONSE_BYTES?: string;
   MAX_RESPONSE_HEADERS?: string;
@@ -77,6 +75,25 @@ describe("oob callback routes", () => {
     expect(response?.status).toBe(200);
     expect(kv.reads).toBe(1);
     expect(kv.writes).toBe(0);
+  });
+
+  it("keeps alternate hosts and unrelated paths out of KV", async () => {
+    const env = makeEnv();
+    const id = token("a");
+    for (const path of [
+      "https://fixtures-alt.mement0rq.com/.git/config",
+      `https://fixtures-alt.mement0rq.com/oob/${id}`,
+      "https://probe.mement0rq.com/wwwroot.bak",
+      `https://${id}.mement0rq.com/`,
+      `/unrelated?token=${id}`,
+      `/oobish?token=${id}`,
+    ]) {
+      expect(await handleOob(makeReq(path), env as never)).toBeNull();
+    }
+    expect(env.OOB?.reads).toBe(0);
+    expect(env.OOB?.writes).toBe(0);
+    expect((await handleOob(makeReq(`/oob?token=${id}`), env as never))?.status).toBe(200);
+    expect(env.OOB?.writes).toBe(1);
   });
 
   it("classifies callback and polling events", async () => {
@@ -176,8 +193,7 @@ describe("oob callback routes", () => {
     const result = await created?.json(); const first = await handleOob(makeReq(new URL(result.public_url).pathname), env as never);
     expect(first?.status).toBe(302); expect(first?.headers.get("location")).toContain(`/r/${token("u")}/1`);
     const evidence = await handleOob(makeReq(`/oob/admin/hits?token=${payload.callback_token}`, { headers: adminHeaders() }), env as never);
-    const redirectHit = (await evidence?.json())?.hits?.find((hit: { response_location?: string }) => hit.response_location);
-    expect(redirectHit?.response_location).toContain(`/r/${token("u")}/1`);
+    expect((await evidence?.json())?.hits).toEqual([]);
     const second = await handleOob(makeReq(new URL(first?.headers.get("location") || "").pathname), env as never);
     expect(second?.headers.get("location")).toBe(payload.destination);
   });
@@ -400,12 +416,13 @@ describe("oob callback routes", () => {
     expect(denied?.status).toBe(401);
   });
 
-  it("supports rate limits", async () => {
+  it("limits traffic without spending KV writes on counters", async () => {
+    let requests = 0;
     const env = {
       ...makeEnv(),
       SKIP_RATE_LIMIT: "false",
-      MAX_REQUEST_BYTES_PER_MINUTE: "1",
-    } as Env;
+      OOB_RATE_LIMIT: { limit: async () => ({ success: ++requests === 1 }) },
+    };
     const id = token("j");
 
     const first = await handleOob(makeReq(`/oob/${id}`), env as never);
@@ -413,6 +430,27 @@ describe("oob callback routes", () => {
 
     expect(first?.status).toBe(200);
     expect(second?.status).toBe(429);
+    expect(env.OOB?.writes).toBe(1);
+  });
+
+  it("denies writes when the daily budget is exhausted and keeps lookups available", async () => {
+    const env = {
+      ...makeEnv(),
+      KV_WRITE_BUDGET: {
+        idFromName: () => "collector",
+        get: () => ({ fetch: async () => new Response(null, { status: 429 }) }),
+      },
+    };
+    const id = token("a");
+
+    const denied = await handleOob(makeReq(`/oob/${id}`), env as never);
+    expect(denied?.status).toBe(429);
+    expect(Number(denied?.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(env.OOB?.writes).toBe(0);
+
+    const lookup = await handleOob(makeReq(`/oob/hits?token=${id}`), env as never);
+    expect(lookup?.status).toBe(200);
+    expect(env.OOB?.writes).toBe(0);
   });
 
   it("does no KV work for invalid callback tokens", async () => {

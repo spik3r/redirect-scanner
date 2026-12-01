@@ -71,7 +71,6 @@ to a third-party collector, that is the finding.
 | `/oob/admin/responses` | Authenticated creation and listing of expiring response presets |
 | `/oob/admin/responses/<id>` | Authenticated read, edit, or deletion of one response preset |
 | `/r/<start-token>` | Public, unguessable provisioned GET/HEAD response or redirect chain |
-| `<token>.hooks.…` | Fires on DNS resolution alone — needs a wildcard record |
 | `/oob/hits?token=<token>` | What called back |
 | `/json/<token>?callback=<fn>` | Controlled JSON response route |
 | `/js/<token>?callback=<fn>` | Controlled JS/JSONP response |
@@ -80,9 +79,7 @@ to a third-party collector, that is the finding.
 | `/redirect/<token>?to=<url>` | Controlled redirect route |
 | `/redirect-chain/<token>?to=<url>&hops=3` | Controlled redirect chain start |
 
-The host form is worth enabling: it fires when the target can resolve a name
-even if it cannot make an outbound HTTP request, which catches cases the path
-form misses. It needs a wildcard DNS record and a matching worker route.
+The Worker logs and stores callback evidence only for `https://hooks.mement0rq.com/oob` and its subpaths. Cloudflare invocation logs are disabled. Other hosts and paths remain outside callback capture. Provisioned response URLs on the hooks host still update their usage counters in KV.
 
 Responses are always JSON, a GIF, or a JS comment — never the caller's own
 content reflected back. A collector that echoed input as HTML would be an XSS
@@ -205,7 +202,8 @@ so local evidence viewers do not need access to Cloudflare logs.
 
 - `ADMIN_TOKEN`: required for `/oob/admin/hits`, `/respond`, `/delay`, `/redirect`, `/redirect-chain`.
 - Response presets are managed through authenticated `/oob/admin/responses` routes. Creation returns a high-entropy public `/r/<start-token>` URL; that URL accepts unauthenticated GET and HEAD and never contains the admin token. Presets default to HTTPS destinations, may restrict destinations with `allowed_hosts`, expire within 24 hours, and stop after their configured `max_uses` count.
-- The in-Worker KV rate limiter is disabled by default because edge rate limiting handles abuse without spending KV operations. Set `SKIP_RATE_LIMIT=false` to re-enable it.
+- The Cloudflare rate-limiting binding allows 120 collector requests per IP per minute at each Cloudflare location and uses no Workers KV writes. Tune it in `wrangler.toml`.
+- A single SQLite-backed Durable Object counts up to 800 attempted collector KV writes per UTC day across Worker locations, leaving 200 writes of headroom on the free account quota. The Worker replies with HTTP 429 and `Retry-After` when it cannot admit a write. Read-only lookups still work, subject to their own limits. Other Workers and direct KV API writes have their own paths to the shared account quota.
 - Recent-token indexing is disabled by default. Set `SKIP_RECENT_TOKENS=false` to maintain `/oob/admin/tokens`; this costs one extra KV read and write for each callback hit.
 - Hit polling and authenticated log reads write to observability logs but do not write audit events back to KV.
 - Once a token reaches `MAX_HITS_PER_TOKEN`, later hits remain in observability logs but stop rewriting that token's KV record.
@@ -216,8 +214,7 @@ so local evidence viewers do not need access to Cloudflare logs.
 - `MAX_REDIRECT_HOPS`: redirect hop cap.
 - `MAX_RESPONSE_BYTES`: response body cap for controlled routes.
 - `MAX_RESPONSE_HEADERS`: max custom response headers accepted as `header-*`.
-- `MAX_REQUESTS_PER_MINUTE`: per-IP request limit.
-- `SKIP_RATE_LIMIT`: defaults to `true`; use `false` or `0` to enable the KV-backed limiter.
+- `SKIP_RATE_LIMIT`: set to `true` or `1` to bypass the Cloudflare rate-limiting binding. The daily write budget still applies.
 - `SKIP_RECENT_TOKENS`: defaults to `true`; use `false` or `0` to maintain the recent-token index.
 - `MAX_DELAY_MS`: response delay cap for `/respond` and `/delay`.
 - `TOKEN_MIN_LENGTH`: token length lower bound.
