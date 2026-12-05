@@ -217,7 +217,7 @@ so local evidence viewers do not need access to Cloudflare logs.
 - `SKIP_RATE_LIMIT`: set to `true` or `1` to bypass the Cloudflare rate-limiting binding. The daily write budget still applies.
 - `SKIP_RECENT_TOKENS`: defaults to `true`; use `false` or `0` to maintain the recent-token index.
 - `MAX_DELAY_MS`: response delay cap for `/respond` and `/delay`.
-- `TOKEN_MIN_LENGTH`: token length lower bound.
+- `TOKEN_MIN_LENGTH`: token length lower bound (default: `8`). The deployed collector uses `8` so short test tokens work in the website viewer.
 - `TOKEN_MAX_LENGTH`: token length upper bound.
 - `TOKEN_HMAC_SECRET`: shared secret used to issue and verify `s1_…` callback tokens. Use at least 32 random characters and store it with `wrangler secret put TOKEN_HMAC_SECRET`.
 - `REQUIRE_SIGNED_TOKENS`: defaults to `false`. Set to `true` only after every token producer has the same secret; valid-looking forged tokens are then rejected before KV access.
